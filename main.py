@@ -1,4 +1,8 @@
 import os
+import hashlib
+import hmac
+import json
+
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
@@ -6,7 +10,7 @@ import jwt
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import func, select
@@ -16,8 +20,9 @@ from sqlalchemy.orm import Session
 from database import get_db
 from engine import account_balance, post_transfer, run_split
 from paystack import create_recipient, initiate_transfer
-from models import Beneficiary, LedgerEntry, PaystackTransfer, SplitRule, User, Wallet
-
+from models import (
+    Beneficiary, LedgerEntry, PaystackTransfer, SplitRule, User, Wallet, WebhookEvent,
+)
 load_dotenv()
 SECRET = os.getenv("JWT_SECRET")
 if not SECRET:
@@ -309,3 +314,43 @@ def create_transfer(data: TransferIn, user: User = Depends(current_user), db: Se
 
     return {"transfer_id": transfer.id, "reference": reference, "status": transfer.status,
             "provider_message": body.get("message"), "already_submitted": False}
+
+
+@app.post("/webhooks/paystack")
+async def paystack_webhook(request: Request, db: Session = Depends(get_db)):
+    raw = await request.body()
+    secret = os.getenv("PAYSTACK_SECRET_KEY", "")
+    expected = hmac.new(secret.encode(), raw, hashlib.sha512).hexdigest()
+    received = request.headers.get("x-paystack-signature", "")
+    if not secret or not hmac.compare_digest(expected, received):
+        raise HTTPException(status_code=401, detail="Invalid signature")
+
+    payload = json.loads(raw)
+    event = payload.get("event", "")
+    data = payload.get("data", {})
+    reference = data.get("reference", "")
+
+    # Remember this event. The UNIQUE rule refuses a repeat.
+    db.add(WebhookEvent(event_key=f"{event}:{reference}", event_type=event))
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        return {"status": "duplicate ignored"}
+
+    transfer = db.scalar(
+        select(PaystackTransfer).where(PaystackTransfer.reference == reference)
+    )
+    if transfer and event in ("transfer.success", "transfer.failed", "transfer.reversed"):
+        new_status = event.split(".")[1]
+        if new_status == "success":
+            if transfer.status in ("pending", "otp"):
+                transfer.status = "success"
+        elif transfer.status in ("pending", "otp", "success"):
+            # Payout did not complete: put the money back with a new ledger entry
+            post_transfer(db, transfer.user_id, "external:paystack",
+                          f"beneficiary:{transfer.beneficiary_id}",
+                          transfer.amount_kobo, f"reversal {reference}")
+            transfer.status = new_status
+    db.commit()
+    return {"status": "ok"}
