@@ -1,18 +1,28 @@
+import os
 from datetime import datetime, timedelta, timezone
 
 import jwt
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
+from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, EmailStr
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
-SECRET = "change-me"   # later this goes in an environment variable
-ph = PasswordHasher()  # hashes passwords safely (argon2)
+from database import get_db
+from models import User
+
+load_dotenv()
+SECRET = os.getenv("JWT_SECRET")
+if not SECRET:
+    raise RuntimeError("JWT_SECRET not found. Check your .env file.")
+
+ph = PasswordHasher()
 bearer = HTTPBearer()
 app = FastAPI(title="PaySplit API")
-
-users = {}  # temporary storage; we replace this with PostgreSQL later
 
 
 class Credentials(BaseModel):
@@ -20,41 +30,53 @@ class Credentials(BaseModel):
     password: str
 
 
-def make_token(email: str) -> str:
+def make_token(user_id: int) -> str:
     expires = datetime.now(timezone.utc) + timedelta(minutes=30)
-    return jwt.encode({"sub": email, "exp": expires}, SECRET, algorithm="HS256")
+    return jwt.encode({"sub": str(user_id), "exp": expires}, SECRET, algorithm="HS256")
 
 
-def current_user(creds: HTTPAuthorizationCredentials = Depends(bearer)) -> str:
+def current_user(
+    creds: HTTPAuthorizationCredentials = Depends(bearer),
+    db: Session = Depends(get_db),
+) -> User:
     try:
         payload = jwt.decode(creds.credentials, SECRET, algorithms=["HS256"])
-    except jwt.PyJWTError:
+        user_id = int(payload["sub"])
+    except (jwt.PyJWTError, KeyError, ValueError):
         raise HTTPException(status_code=401, detail="Invalid or expired token")
-    return payload["sub"]
+    user = db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+    return user
 
 
 @app.post("/auth/signup", status_code=201)
-def signup(data: Credentials):
-    if data.email in users:
+def signup(data: Credentials, db: Session = Depends(get_db)):
+    email = data.email.lower()
+    if db.scalar(select(User).where(User.email == email)):
         raise HTTPException(status_code=409, detail="Email already registered")
-    users[data.email] = {"password_hash": ph.hash(data.password)}
+    db.add(User(email=email, password_hash=ph.hash(data.password)))
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Email already registered")
     return {"message": "Account created"}
 
 
 @app.post("/auth/login")
-def login(data: Credentials):
-    user = users.get(data.email)
+def login(data: Credentials, db: Session = Depends(get_db)):
+    user = db.scalar(select(User).where(User.email == data.email.lower()))
     if not user:
         raise HTTPException(status_code=401, detail="Wrong email or password")
     try:
-        ph.verify(user["password_hash"], data.password)
+        ph.verify(user.password_hash, data.password)
     except VerifyMismatchError:
         raise HTTPException(status_code=401, detail="Wrong email or password")
-    return {"access_token": make_token(data.email), "token_type": "bearer"}
+    return {"access_token": make_token(user.id), "token_type": "bearer"}
 
 
 @app.get("/wallets")
-def my_wallets(email: str = Depends(current_user)):
-    # Fake data for now. Later this reads from the database,
-    # filtered to ONLY this user's wallets.
+def my_wallets(user: User = Depends(current_user)):
+    # Still fake data. Next we replace this with a real wallets table.
     return [{"id": 1, "name": "Savings", "balance_kobo": 20000000}]
