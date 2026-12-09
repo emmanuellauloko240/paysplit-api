@@ -13,7 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from database import get_db
-from models import User
+from models import User, Wallet
 
 load_dotenv()
 SECRET = os.getenv("JWT_SECRET")
@@ -29,6 +29,9 @@ class Credentials(BaseModel):
     email: EmailStr
     password: str
 
+
+class WalletIn(BaseModel):
+    name: str
 
 def make_token(user_id: int) -> str:
     expires = datetime.now(timezone.utc) + timedelta(minutes=30)
@@ -76,7 +79,17 @@ def login(data: Credentials, db: Session = Depends(get_db)):
     return {"access_token": make_token(user.id), "token_type": "bearer"}
 
 
-@app.get("/wallets")
-def my_wallets(user: User = Depends(current_user)):
-    # Still fake data. Next we replace this with a real wallets table.
-    return [{"id": 1, "name": "Savings", "balance_kobo": 20000000}]
+@app.post("/wallets", status_code=201)
+def create_wallet(
+    data: WalletIn,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    wallet = Wallet(user_id=user.id, name=data.name)
+    db.add(wallet)
+    db.commit()
+    db.refresh(wallet)
+
+    wallets = db.scalars(select(Wallet).where(Wallet.user_id == user.id)).all()
+
+    return {"id": wallet.id, "name": wallet.name}
