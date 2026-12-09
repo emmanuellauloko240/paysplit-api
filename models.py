@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import DateTime, ForeignKey, String
+from sqlalchemy import BigInteger, DateTime, ForeignKey, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from database import Base
@@ -37,3 +37,49 @@ class Beneficiary(Base):
     created_at: Mapped[datetime] = mapped_column(
     DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
 )
+
+class SplitRule(Base):
+    __tablename__ = "split_rules"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(10))          # "fixed" or "percent"
+    value: Mapped[int] = mapped_column(BigInteger)         # kobo, or basis points (1000 = 10%)
+    target_type: Mapped[str] = mapped_column(String(20))   # "wallet" or "beneficiary"
+    target_id: Mapped[int] = mapped_column()
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
+    )
+
+
+class SplitRun(Base):
+    __tablename__ = "split_runs"
+    __table_args__ = (
+        UniqueConstraint("user_id", "cycle_key", name="uq_run_user_cycle"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    cycle_key: Mapped[str] = mapped_column(String(20))     # e.g. "2026-12"
+    income_kobo: Mapped[int] = mapped_column(BigInteger)
+    status: Mapped[str] = mapped_column(String(20))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
+    )
+
+
+class LedgerEntry(Base):
+    __tablename__ = "ledger_entries"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    group_id: Mapped[str] = mapped_column(String(36), index=True)
+    account: Mapped[str] = mapped_column(String(50), index=True)
+    amount_kobo: Mapped[int] = mapped_column(BigInteger)   # + money in, - money out
+    split_run_id: Mapped[int | None] = mapped_column(
+        ForeignKey("split_runs.id"), nullable=True
+    )
+    memo: Mapped[str] = mapped_column(String(200))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
+    )
