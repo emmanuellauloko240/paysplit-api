@@ -15,7 +15,8 @@ from sqlalchemy.orm import Session
 
 from database import get_db
 from engine import account_balance, post_transfer, run_split
-from models import Beneficiary, LedgerEntry, SplitRule, User, Wallet
+from paystack import create_recipient, initiate_transfer
+from models import Beneficiary, LedgerEntry, PaystackTransfer, SplitRule, User, Wallet
 
 load_dotenv()
 SECRET = os.getenv("JWT_SECRET")
@@ -54,6 +55,11 @@ class IncomeIn(BaseModel):
 
 class RunIn(BaseModel):
     cycle_key: str | None = None
+
+class TransferIn(BaseModel):
+    beneficiary_id: int
+    amount_kobo: int = Field(gt=0)
+    idempotency_key: str = Field(min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
 
 class RuleIn(BaseModel):
     kind: Literal["fixed", "percent"]
@@ -256,3 +262,50 @@ def transactions(user: User = Depends(current_user), db: Session = Depends(get_d
     return [{"id": e.id, "group_id": e.group_id, "account": e.account,
              "amount_kobo": e.amount_kobo, "memo": e.memo, "created_at": e.created_at}
             for e in rows]
+@app.post("/transfers", status_code=201)
+def create_transfer(data: TransferIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    reference = f"ps-{user.id}-{data.idempotency_key}".lower()
+
+    existing = db.scalar(select(PaystackTransfer).where(PaystackTransfer.reference == reference))
+    if existing:
+        return {"transfer_id": existing.id, "reference": existing.reference,
+                "status": existing.status, "already_submitted": True}
+
+    ben = db.get(Beneficiary, data.beneficiary_id)
+    if not ben or ben.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Beneficiary not found")
+
+    available = account_balance(db, user.id, f"beneficiary:{ben.id}")
+    if available < data.amount_kobo:
+        raise HTTPException(status_code=422, detail="Not enough allocated to this beneficiary")
+
+    code, body = create_recipient(ben.name, ben.account_number, ben.bank_code)
+    if code not in (200, 201) or not body.get("status"):
+        raise HTTPException(status_code=502, detail=body.get("message", "Paystack refused the recipient"))
+
+    transfer = PaystackTransfer(
+        user_id=user.id, beneficiary_id=ben.id, amount_kobo=data.amount_kobo,
+        reference=reference, recipient_code=body["data"]["recipient_code"], status="pending",
+    )
+    db.add(transfer)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Duplicate request, try again")
+    db.refresh(transfer)
+
+    code, body = initiate_transfer(data.amount_kobo, transfer.recipient_code, reference)
+    if code in (200, 201) and body.get("status"):
+        transfer.transfer_code = body["data"].get("transfer_code")
+        transfer.status = body["data"].get("status", "pending")
+        post_transfer(db, user.id, f"beneficiary:{ben.id}", "external:paystack",
+                      data.amount_kobo, f"paystack {reference}")
+    elif body.get("code") == "transfer_unavailable":
+        transfer.status = "provider_blocked"
+    else:
+        transfer.status = "failed"
+    db.commit()
+
+    return {"transfer_id": transfer.id, "reference": reference, "status": transfer.status,
+            "provider_message": body.get("message"), "already_submitted": False}
