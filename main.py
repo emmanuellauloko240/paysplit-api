@@ -1,9 +1,8 @@
-import os
 import hashlib
 import hmac
-import secrets
 import json
-
+import os
+import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
@@ -20,11 +19,12 @@ from sqlalchemy.orm import Session
 
 from database import get_db
 from engine import account_balance, post_transfer, run_split
-from paystack import create_recipient, initiate_transfer
 from models import (
-    Beneficiary, KycRecord, LedgerEntry, PasswordReset, PaystackTransfer,
+    AuditLog, Beneficiary, KycRecord, LedgerEntry, PasswordReset, PaystackTransfer,
     SplitRule, User, Wallet, WebhookEvent,
 )
+from paystack import create_recipient, initiate_transfer
+
 load_dotenv()
 SECRET = os.getenv("JWT_SECRET")
 if not SECRET:
@@ -34,6 +34,8 @@ ph = PasswordHasher()
 bearer = HTTPBearer()
 app = FastAPI(title="PaySplit API")
 
+
+# ---------- Input shapes (what clients send) ----------
 
 class Credentials(BaseModel):
     email: EmailStr
@@ -49,6 +51,7 @@ class BeneficiaryIn(BaseModel):
     bank_code: str
     account_number: str
 
+
 class RuleIn(BaseModel):
     kind: Literal["fixed", "percent"]
     value: int = Field(gt=0)
@@ -62,6 +65,7 @@ class IncomeIn(BaseModel):
 
 class RunIn(BaseModel):
     cycle_key: str | None = None
+
 
 class TransferIn(BaseModel):
     beneficiary_id: int
@@ -79,27 +83,22 @@ class ResetRequestIn(BaseModel):
 
 
 class ResetConfirmIn(BaseModel):
-    token: str
     new_password: str = Field(min_length=8)
+    token: str
 
 
-class RuleIn(BaseModel):
-    kind: Literal["fixed", "percent"]
-    value: int = Field(gt=0)
-    target_type: Literal["wallet", "beneficiary"]
-    target_id: int
-
-
-class IncomeIn(BaseModel):
-    amount_kobo: int = Field(gt=0)
-
-
-class RunIn(BaseModel):
-    cycle_key: str | None = None
+# ---------- Helpers ----------
 
 def make_token(user_id: int) -> str:
     expires = datetime.now(timezone.utc) + timedelta(minutes=30)
     return jwt.encode({"sub": str(user_id), "exp": expires}, SECRET, algorithm="HS256")
+
+
+def audit(db: Session, user_id, action: str, detail: str = ""):
+    """Write one permanent line to the audit log.
+    Never put passwords, tokens or full ID numbers here."""
+    db.add(AuditLog(user_id=user_id, action=action, detail=detail[:300]))
+    db.commit()
 
 
 def current_user(
@@ -116,6 +115,8 @@ def current_user(
         raise HTTPException(status_code=401, detail="Invalid or expired token")
     return user
 
+
+# ---------- Auth ----------
 
 @app.post("/auth/signup", status_code=201)
 def signup(data: Credentials, db: Session = Depends(get_db)):
@@ -135,13 +136,56 @@ def signup(data: Credentials, db: Session = Depends(get_db)):
 def login(data: Credentials, db: Session = Depends(get_db)):
     user = db.scalar(select(User).where(User.email == data.email.lower()))
     if not user:
+        audit(db, None, "login_failed", "unknown email")
         raise HTTPException(status_code=401, detail="Wrong email or password")
     try:
         ph.verify(user.password_hash, data.password)
     except VerifyMismatchError:
+        audit(db, user.id, "login_failed", "wrong password")
         raise HTTPException(status_code=401, detail="Wrong email or password")
+    audit(db, user.id, "login_success")
     return {"access_token": make_token(user.id), "token_type": "bearer"}
 
+
+@app.post("/auth/password-reset/request")
+def password_reset_request(data: ResetRequestIn, db: Session = Depends(get_db)):
+    # Same reply whether or not the email exists, so nobody can probe for accounts.
+    response = {"message": "If that email exists, a reset link has been sent"}
+    user = db.scalar(select(User).where(User.email == data.email.lower()))
+    if not user:
+        return response
+    token = secrets.token_urlsafe(32)
+    db.add(PasswordReset(
+        user_id=user.id,
+        token_hash=hashlib.sha256(token.encode()).hexdigest(),
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=15),
+    ))
+    db.commit()
+    audit(db, user.id, "password_reset_requested")
+    if os.getenv("DEV_RETURN_RESET_TOKEN", "").lower() == "true":
+        response["dev_reset_token"] = token
+    return response
+
+
+@app.post("/auth/password-reset/confirm")
+def password_reset_confirm(data: ResetConfirmIn, db: Session = Depends(get_db)):
+    token_hash = hashlib.sha256(data.token.encode()).hexdigest()
+    reset = db.scalar(select(PasswordReset).where(PasswordReset.token_hash == token_hash))
+    if (
+        not reset
+        or reset.used
+        or reset.expires_at < datetime.now(timezone.utc)
+    ):
+        raise HTTPException(status_code=400, detail="Invalid or expired reset token")
+    user = db.get(User, reset.user_id)
+    user.password_hash = ph.hash(data.new_password)
+    reset.used = True
+    db.commit()
+    audit(db, user.id, "password_reset_completed")
+    return {"message": "Password updated"}
+
+
+# ---------- Wallets ----------
 
 @app.post("/wallets", status_code=201)
 def create_wallet(
@@ -164,6 +208,38 @@ def list_wallets(
     wallets = db.scalars(select(Wallet).where(Wallet.user_id == user.id)).all()
     return [{"id": w.id, "name": w.name} for w in wallets]
 
+
+@app.put("/wallets/{wallet_id}")
+def update_wallet(wallet_id: int, data: WalletIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    wallet = db.get(Wallet, wallet_id)
+    if not wallet or wallet.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Wallet not found")
+    wallet.name = data.name
+    db.commit()
+    return {"id": wallet.id, "name": wallet.name}
+
+
+@app.delete("/wallets/{wallet_id}", status_code=204)
+def delete_wallet(wallet_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    wallet = db.get(Wallet, wallet_id)
+    if not wallet or wallet.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Wallet not found")
+    if account_balance(db, user.id, f"wallet:{wallet.id}") != 0:
+        raise HTTPException(status_code=409, detail="Wallet still holds money")
+    rules = db.scalars(
+        select(SplitRule).where(
+            SplitRule.user_id == user.id,
+            SplitRule.target_type == "wallet",
+            SplitRule.target_id == wallet.id,
+        )
+    ).all()
+    for rule in rules:
+        db.delete(rule)
+    db.delete(wallet)
+    db.commit()
+
+
+# ---------- Beneficiaries ----------
 
 @app.post("/beneficiaries", status_code=201)
 def create_beneficiary(
@@ -200,6 +276,43 @@ def list_beneficiaries(
         }
         for b in rows
     ]
+
+
+@app.put("/beneficiaries/{beneficiary_id}")
+def update_beneficiary(beneficiary_id: int, data: BeneficiaryIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    ben = db.get(Beneficiary, beneficiary_id)
+    if not ben or ben.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Beneficiary not found")
+    ben.name = data.name
+    ben.bank_code = data.bank_code
+    ben.account_number = data.account_number
+    db.commit()
+    return {"id": ben.id, "name": ben.name}
+
+
+@app.delete("/beneficiaries/{beneficiary_id}", status_code=204)
+def delete_beneficiary(beneficiary_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    ben = db.get(Beneficiary, beneficiary_id)
+    if not ben or ben.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Beneficiary not found")
+    if account_balance(db, user.id, f"beneficiary:{ben.id}") != 0:
+        raise HTTPException(status_code=409, detail="Beneficiary still has money allocated")
+    if db.scalar(select(PaystackTransfer).where(PaystackTransfer.beneficiary_id == ben.id)):
+        raise HTTPException(status_code=409, detail="Beneficiary has transfer history")
+    rules = db.scalars(
+        select(SplitRule).where(
+            SplitRule.user_id == user.id,
+            SplitRule.target_type == "beneficiary",
+            SplitRule.target_id == ben.id,
+        )
+    ).all()
+    for rule in rules:
+        db.delete(rule)
+    db.delete(ben)
+    db.commit()
+
+
+# ---------- Split rules, income, split engine ----------
 
 @app.post("/split-rules", status_code=201)
 def create_rule(data: RuleIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
@@ -281,17 +394,20 @@ def transactions(user: User = Depends(current_user), db: Session = Depends(get_d
     return [{"id": e.id, "group_id": e.group_id, "account": e.account,
              "amount_kobo": e.amount_kobo, "memo": e.memo, "created_at": e.created_at}
             for e in rows]
-    return [{"id": e.id, "group_id": e.group_id, "account": e.account,
-             "amount_kobo": e.amount_kobo, "memo": e.memo, "created_at": e.created_at}
-            for e in rows]
+
+
+# ---------- Payouts (Paystack) ----------
+
 @app.post("/transfers", status_code=201)
 def create_transfer(data: TransferIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    # The reference is created BEFORE calling Paystack, so a retry can never pay twice.
     reference = f"ps-{user.id}-{data.idempotency_key}".lower()
 
     existing = db.scalar(select(PaystackTransfer).where(PaystackTransfer.reference == reference))
     if existing:
         return {"transfer_id": existing.id, "reference": existing.reference,
                 "status": existing.status, "already_submitted": True}
+
     kyc = db.scalar(select(KycRecord).where(KycRecord.user_id == user.id))
     if not kyc or kyc.status != "verified":
         raise HTTPException(status_code=403, detail="Identity verification required before payouts")
@@ -332,6 +448,7 @@ def create_transfer(data: TransferIn, user: User = Depends(current_user), db: Se
         transfer.status = "failed"
     db.commit()
 
+    audit(db, user.id, "transfer_created", f"{reference} {transfer.status}")
     return {"transfer_id": transfer.id, "reference": reference, "status": transfer.status,
             "provider_message": body.get("message"), "already_submitted": False}
 
@@ -375,6 +492,9 @@ async def paystack_webhook(request: Request, db: Session = Depends(get_db)):
     db.commit()
     return {"status": "ok"}
 
+
+# ---------- KYC ----------
+
 @app.post("/kyc/submit")
 def kyc_submit(data: KycIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
     record = db.scalar(select(KycRecord).where(KycRecord.user_id == user.id))
@@ -387,6 +507,7 @@ def kyc_submit(data: KycIn, user: User = Depends(current_user), db: Session = De
     record.id_last4 = data.id_number[-4:]      # only the last 4 digits are kept
     record.status = "pending_provider"
     db.commit()
+    audit(db, user.id, "kyc_submitted", f"{data.id_type} ending {data.id_number[-4:]}")
     return {
         "status": record.status,
         "id_type": record.id_type,
@@ -402,8 +523,10 @@ def kyc_status(user: User = Depends(current_user), db: Session = Depends(get_db)
         return {"status": "unverified"}
     return {"status": record.status, "id_type": record.id_type, "id_last4": record.id_last4}
 
+
 @app.post("/kyc/sandbox-approve")
 def kyc_sandbox_approve(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    # Only works when KYC_SANDBOX_MODE is "true" (local demo). Off on the live server.
     if os.getenv("KYC_SANDBOX_MODE", "").lower() != "true":
         raise HTTPException(status_code=404, detail="Not found")
     record = db.scalar(select(KycRecord).where(KycRecord.user_id == user.id))
@@ -412,100 +535,17 @@ def kyc_sandbox_approve(user: User = Depends(current_user), db: Session = Depend
     record.status = "verified"
     record.provider_ref = "sandbox-switch"
     db.commit()
+    audit(db, user.id, "kyc_sandbox_approved")
     return {"status": record.status, "provider_ref": record.provider_ref}
 
-@app.put("/wallets/{wallet_id}")
-def update_wallet(wallet_id: int, data: WalletIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    wallet = db.get(Wallet, wallet_id)
-    if not wallet or wallet.user_id != user.id:
-        raise HTTPException(status_code=404, detail="Wallet not found")
-    wallet.name = data.name
-    db.commit()
-    return {"id": wallet.id, "name": wallet.name}
 
+# ---------- Audit log ----------
 
-@app.delete("/wallets/{wallet_id}", status_code=204)
-def delete_wallet(wallet_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    wallet = db.get(Wallet, wallet_id)
-    if not wallet or wallet.user_id != user.id:
-        raise HTTPException(status_code=404, detail="Wallet not found")
-    if account_balance(db, user.id, f"wallet:{wallet.id}") != 0:
-        raise HTTPException(status_code=409, detail="Wallet still holds money")
-    rules = db.scalars(
-        select(SplitRule).where(
-            SplitRule.user_id == user.id,
-            SplitRule.target_type == "wallet",
-            SplitRule.target_id == wallet.id,
-        )
+@app.get("/audit-logs")
+def list_audit_logs(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    rows = db.scalars(
+        select(AuditLog).where(AuditLog.user_id == user.id)
+        .order_by(AuditLog.id.desc()).limit(50)
     ).all()
-    for rule in rules:
-        db.delete(rule)
-    db.delete(wallet)
-    db.commit()
-
-
-@app.put("/beneficiaries/{beneficiary_id}")
-def update_beneficiary(beneficiary_id: int, data: BeneficiaryIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    ben = db.get(Beneficiary, beneficiary_id)
-    if not ben or ben.user_id != user.id:
-        raise HTTPException(status_code=404, detail="Beneficiary not found")
-    ben.name = data.name
-    ben.bank_code = data.bank_code
-    ben.account_number = data.account_number
-    db.commit()
-    return {"id": ben.id, "name": ben.name}
-
-
-@app.delete("/beneficiaries/{beneficiary_id}", status_code=204)
-def delete_beneficiary(beneficiary_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    ben = db.get(Beneficiary, beneficiary_id)
-    if not ben or ben.user_id != user.id:
-        raise HTTPException(status_code=404, detail="Beneficiary not found")
-    if account_balance(db, user.id, f"beneficiary:{ben.id}") != 0:
-        raise HTTPException(status_code=409, detail="Beneficiary still has money allocated")
-    if db.scalar(select(PaystackTransfer).where(PaystackTransfer.beneficiary_id == ben.id)):
-        raise HTTPException(status_code=409, detail="Beneficiary has transfer history")
-    rules = db.scalars(
-        select(SplitRule).where(
-            SplitRule.user_id == user.id,
-            SplitRule.target_type == "beneficiary",
-            SplitRule.target_id == ben.id,
-        )
-    ).all()
-    for rule in rules:
-        db.delete(rule)
-    db.delete(ben)
-    db.commit()
-
-@app.post("/auth/password-reset/request")
-def password_reset_request(data: ResetRequestIn, db: Session = Depends(get_db)):
-    response = {"message": "If that email exists, a reset link has been sent"}
-    user = db.scalar(select(User).where(User.email == data.email.lower()))
-    if not user:
-        return response
-    token = secrets.token_urlsafe(32)
-    db.add(PasswordReset(
-        user_id=user.id,
-        token_hash=hashlib.sha256(token.encode()).hexdigest(),
-        expires_at=datetime.now(timezone.utc) + timedelta(minutes=15),
-    ))
-    db.commit()
-    if os.getenv("DEV_RETURN_RESET_TOKEN", "").lower() == "true":
-        response["dev_reset_token"] = token
-    return response
-
-@app.post("/auth/password-reset/confirm")
-def password_reset_confirm(data: ResetConfirmIn, db: Session = Depends(get_db)):
-    token_hash = hashlib.sha256(data.token.encode()).hexdigest()
-    reset = db.scalar(select(PasswordReset).where(PasswordReset.token_hash == token_hash))
-    if (
-        not reset
-        or reset.used
-        or reset.expires_at < datetime.now(timezone.utc)
-    ):
-        raise HTTPException(status_code=400, detail="Invalid or expired reset token")
-    user = db.get(User, reset.user_id)
-    user.password_hash = ph.hash(data.new_password)
-    reset.used = True
-    db.commit()
-    return {"message": "Password updated"}
+    return [{"id": a.id, "action": a.action, "detail": a.detail, "created_at": a.created_at}
+            for a in rows]
