@@ -1,6 +1,7 @@
 import os
 import hashlib
 import hmac
+import secrets
 import json
 
 from datetime import datetime, timedelta, timezone
@@ -21,7 +22,8 @@ from database import get_db
 from engine import account_balance, post_transfer, run_split
 from paystack import create_recipient, initiate_transfer
 from models import (
-    Beneficiary, KycRecord, LedgerEntry, PaystackTransfer, SplitRule, User, Wallet, WebhookEvent,
+    Beneficiary, KycRecord, LedgerEntry, PasswordReset, PaystackTransfer,
+    SplitRule, User, Wallet, WebhookEvent,
 )
 load_dotenv()
 SECRET = os.getenv("JWT_SECRET")
@@ -70,6 +72,15 @@ class TransferIn(BaseModel):
 class KycIn(BaseModel):
     id_type: Literal["nin", "bvn"]
     id_number: str = Field(pattern=r"^\d{11}$")
+
+
+class ResetRequestIn(BaseModel):
+    email: EmailStr
+
+
+class ResetConfirmIn(BaseModel):
+    token: str
+    new_password: str = Field(min_length=8)
 
 
 class RuleIn(BaseModel):
@@ -465,3 +476,36 @@ def delete_beneficiary(beneficiary_id: int, user: User = Depends(current_user), 
         db.delete(rule)
     db.delete(ben)
     db.commit()
+
+@app.post("/auth/password-reset/request")
+def password_reset_request(data: ResetRequestIn, db: Session = Depends(get_db)):
+    response = {"message": "If that email exists, a reset link has been sent"}
+    user = db.scalar(select(User).where(User.email == data.email.lower()))
+    if not user:
+        return response
+    token = secrets.token_urlsafe(32)
+    db.add(PasswordReset(
+        user_id=user.id,
+        token_hash=hashlib.sha256(token.encode()).hexdigest(),
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=15),
+    ))
+    db.commit()
+    if os.getenv("DEV_RETURN_RESET_TOKEN", "").lower() == "true":
+        response["dev_reset_token"] = token
+    return response
+
+@app.post("/auth/password-reset/confirm")
+def password_reset_confirm(data: ResetConfirmIn, db: Session = Depends(get_db)):
+    token_hash = hashlib.sha256(data.token.encode()).hexdigest()
+    reset = db.scalar(select(PasswordReset).where(PasswordReset.token_hash == token_hash))
+    if (
+        not reset
+        or reset.used
+        or reset.expires_at < datetime.now(timezone.utc)
+    ):
+        raise HTTPException(status_code=400, detail="Invalid or expired reset token")
+    user = db.get(User, reset.user_id)
+    user.password_hash = ph.hash(data.new_password)
+    reset.used = True
+    db.commit()
+    return {"message": "Password updated"}
