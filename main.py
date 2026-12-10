@@ -35,7 +35,6 @@ bearer = HTTPBearer()
 app = FastAPI(title="PaySplit API")
 
 
-# ---------- Input shapes (what clients send) ----------
 
 class Credentials(BaseModel):
     email: EmailStr
@@ -87,7 +86,6 @@ class ResetConfirmIn(BaseModel):
     token: str
 
 
-# ---------- Helpers ----------
 
 def make_token(user_id: int) -> str:
     expires = datetime.now(timezone.utc) + timedelta(minutes=30)
@@ -116,7 +114,6 @@ def current_user(
     return user
 
 
-# ---------- Auth ----------
 
 @app.post("/auth/signup", status_code=201)
 def signup(data: Credentials, db: Session = Depends(get_db)):
@@ -149,7 +146,8 @@ def login(data: Credentials, db: Session = Depends(get_db)):
 
 @app.post("/auth/password-reset/request")
 def password_reset_request(data: ResetRequestIn, db: Session = Depends(get_db)):
-    # Same reply whether or not the email exists, so nobody can probe for accounts.
+
+
     response = {"message": "If that email exists, a reset link has been sent"}
     user = db.scalar(select(User).where(User.email == data.email.lower()))
     if not user:
@@ -185,7 +183,6 @@ def password_reset_confirm(data: ResetConfirmIn, db: Session = Depends(get_db)):
     return {"message": "Password updated"}
 
 
-# ---------- Wallets ----------
 
 @app.post("/wallets", status_code=201)
 def create_wallet(
@@ -239,7 +236,6 @@ def delete_wallet(wallet_id: int, user: User = Depends(current_user), db: Sessio
     db.commit()
 
 
-# ---------- Beneficiaries ----------
 
 @app.post("/beneficiaries", status_code=201)
 def create_beneficiary(
@@ -312,7 +308,6 @@ def delete_beneficiary(beneficiary_id: int, user: User = Depends(current_user), 
     db.commit()
 
 
-# ---------- Split rules, income, split engine ----------
 
 @app.post("/split-rules", status_code=201)
 def create_rule(data: RuleIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
@@ -396,11 +391,10 @@ def transactions(user: User = Depends(current_user), db: Session = Depends(get_d
             for e in rows]
 
 
-# ---------- Payouts (Paystack) ----------
 
 @app.post("/transfers", status_code=201)
 def create_transfer(data: TransferIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    # The reference is created BEFORE calling Paystack, so a retry can never pay twice.
+
     reference = f"ps-{user.id}-{data.idempotency_key}".lower()
 
     existing = db.scalar(select(PaystackTransfer).where(PaystackTransfer.reference == reference))
@@ -467,7 +461,6 @@ async def paystack_webhook(request: Request, db: Session = Depends(get_db)):
     data = payload.get("data", {})
     reference = data.get("reference", "")
 
-    # Remember this event. The UNIQUE rule refuses a repeat.
     db.add(WebhookEvent(event_key=f"{event}:{reference}", event_type=event))
     try:
         db.flush()
@@ -526,7 +519,7 @@ def kyc_status(user: User = Depends(current_user), db: Session = Depends(get_db)
 
 @app.post("/kyc/sandbox-approve")
 def kyc_sandbox_approve(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    # Only works when KYC_SANDBOX_MODE is "true" (local demo). Off on the live server.
+
     if os.getenv("KYC_SANDBOX_MODE", "").lower() != "true":
         raise HTTPException(status_code=404, detail="Not found")
     record = db.scalar(select(KycRecord).where(KycRecord.user_id == user.id))
@@ -539,7 +532,6 @@ def kyc_sandbox_approve(user: User = Depends(current_user), db: Session = Depend
     return {"status": record.status, "provider_ref": record.provider_ref}
 
 
-# ---------- Audit log ----------
 
 @app.get("/audit-logs")
 def list_audit_logs(user: User = Depends(current_user), db: Session = Depends(get_db)):

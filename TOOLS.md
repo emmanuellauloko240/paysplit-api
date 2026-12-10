@@ -14,7 +14,7 @@
 | HTTP client | httpx | Simple synchronous client with timeouts for calling Paystack. |
 | Config and secrets | python-dotenv locally, environment variables on Render | Keeps keys out of the repository (`.env` is git-ignored). |
 | Source control | Git and GitHub | Small commits through the build; Render deploys from `main`. |
-| Testing and docs | FastAPI `/docs`, small Python scripts (a signed fake webhook test), curl examples | No paid tools needed; every flow can be exercised from the browser or the command line. |
+| Testing and docs | pytest, FastAPI `/docs`, a signed fake webhook script | Three pytest tests check the money logic (split totals, repeat runs, transfer idempotency). Every endpoint can be tried from the `/docs` page. No paid tools needed. |
 
 ## Design choices worth knowing
 
@@ -24,4 +24,4 @@
 
 ## What I would do with more time
 
-Connect a KYC provider with liveness, add transactional emails and notifications, add an automatic scheduler for pay cycles, a real Paystack dedicated virtual account for the collection account (needs a registered business account), rate limiting on auth endpoints, database migrations (Alembic) and automated tests.
+Connect a KYC provider with liveness, add transactional emails and notifications, add an automatic scheduler for pay cycles, a real Paystack dedicated virtual account for the collection account (needs a registered business account), rate limiting on auth endpoints, database migrations (Alembic) and more automated tests.
