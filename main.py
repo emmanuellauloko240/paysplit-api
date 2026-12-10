@@ -402,3 +402,66 @@ def kyc_sandbox_approve(user: User = Depends(current_user), db: Session = Depend
     record.provider_ref = "sandbox-switch"
     db.commit()
     return {"status": record.status, "provider_ref": record.provider_ref}
+
+@app.put("/wallets/{wallet_id}")
+def update_wallet(wallet_id: int, data: WalletIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    wallet = db.get(Wallet, wallet_id)
+    if not wallet or wallet.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Wallet not found")
+    wallet.name = data.name
+    db.commit()
+    return {"id": wallet.id, "name": wallet.name}
+
+
+@app.delete("/wallets/{wallet_id}", status_code=204)
+def delete_wallet(wallet_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    wallet = db.get(Wallet, wallet_id)
+    if not wallet or wallet.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Wallet not found")
+    if account_balance(db, user.id, f"wallet:{wallet.id}") != 0:
+        raise HTTPException(status_code=409, detail="Wallet still holds money")
+    rules = db.scalars(
+        select(SplitRule).where(
+            SplitRule.user_id == user.id,
+            SplitRule.target_type == "wallet",
+            SplitRule.target_id == wallet.id,
+        )
+    ).all()
+    for rule in rules:
+        db.delete(rule)
+    db.delete(wallet)
+    db.commit()
+
+
+@app.put("/beneficiaries/{beneficiary_id}")
+def update_beneficiary(beneficiary_id: int, data: BeneficiaryIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    ben = db.get(Beneficiary, beneficiary_id)
+    if not ben or ben.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Beneficiary not found")
+    ben.name = data.name
+    ben.bank_code = data.bank_code
+    ben.account_number = data.account_number
+    db.commit()
+    return {"id": ben.id, "name": ben.name}
+
+
+@app.delete("/beneficiaries/{beneficiary_id}", status_code=204)
+def delete_beneficiary(beneficiary_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    ben = db.get(Beneficiary, beneficiary_id)
+    if not ben or ben.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Beneficiary not found")
+    if account_balance(db, user.id, f"beneficiary:{ben.id}") != 0:
+        raise HTTPException(status_code=409, detail="Beneficiary still has money allocated")
+    if db.scalar(select(PaystackTransfer).where(PaystackTransfer.beneficiary_id == ben.id)):
+        raise HTTPException(status_code=409, detail="Beneficiary has transfer history")
+    rules = db.scalars(
+        select(SplitRule).where(
+            SplitRule.user_id == user.id,
+            SplitRule.target_type == "beneficiary",
+            SplitRule.target_id == ben.id,
+        )
+    ).all()
+    for rule in rules:
+        db.delete(rule)
+    db.delete(ben)
+    db.commit()
