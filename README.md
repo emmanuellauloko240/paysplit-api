@@ -3,7 +3,7 @@
 A backend that automatically splits a user's incoming salary into savings wallets and payouts to other people, based on rules the user defines. Built for the PaySplit backend assessment (internship practical project).
 
 - **Live API docs:** https://paysplit-api-gyt6.onrender.com/docs
-- **Demo video:** TODO_ADD_LINK
+- **Demo video:** https://drive.google.com/file/d/1WxshuYa0qeZ9qDEhfZxufhmD28CT_bQo/view?usp=drive_link
 - **Tool choices:** see [TOOLS.md](TOOLS.md)
 
 > The live API runs on a free host, so the first request after a quiet period can take 30-60 seconds while it wakes up.
