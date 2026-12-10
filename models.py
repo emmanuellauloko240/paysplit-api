@@ -109,3 +109,16 @@ class WebhookEvent(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
     )
+
+class KycRecord(Base):
+    __tablename__ = "kyc_records"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), unique=True, index=True)
+    status: Mapped[str] = mapped_column(String(30), default="unverified")
+    id_type: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    id_last4: Mapped[str | None] = mapped_column(String(4), nullable=True)
+    provider_ref: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
+    )

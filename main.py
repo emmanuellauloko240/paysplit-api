@@ -21,7 +21,7 @@ from database import get_db
 from engine import account_balance, post_transfer, run_split
 from paystack import create_recipient, initiate_transfer
 from models import (
-    Beneficiary, LedgerEntry, PaystackTransfer, SplitRule, User, Wallet, WebhookEvent,
+    Beneficiary, KycRecord, LedgerEntry, PaystackTransfer, SplitRule, User, Wallet, WebhookEvent,
 )
 load_dotenv()
 SECRET = os.getenv("JWT_SECRET")
@@ -65,6 +65,12 @@ class TransferIn(BaseModel):
     beneficiary_id: int
     amount_kobo: int = Field(gt=0)
     idempotency_key: str = Field(min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+
+
+class KycIn(BaseModel):
+    id_type: Literal["nin", "bvn"]
+    id_number: str = Field(pattern=r"^\d{11}$")
+
 
 class RuleIn(BaseModel):
     kind: Literal["fixed", "percent"]
@@ -275,6 +281,9 @@ def create_transfer(data: TransferIn, user: User = Depends(current_user), db: Se
     if existing:
         return {"transfer_id": existing.id, "reference": existing.reference,
                 "status": existing.status, "already_submitted": True}
+    kyc = db.scalar(select(KycRecord).where(KycRecord.user_id == user.id))
+    if not kyc or kyc.status != "verified":
+        raise HTTPException(status_code=403, detail="Identity verification required before payouts")
 
     ben = db.get(Beneficiary, data.beneficiary_id)
     if not ben or ben.user_id != user.id:
@@ -354,3 +363,42 @@ async def paystack_webhook(request: Request, db: Session = Depends(get_db)):
             transfer.status = new_status
     db.commit()
     return {"status": "ok"}
+
+@app.post("/kyc/submit")
+def kyc_submit(data: KycIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    record = db.scalar(select(KycRecord).where(KycRecord.user_id == user.id))
+    if record and record.status == "verified":
+        return {"status": "verified"}
+    if not record:
+        record = KycRecord(user_id=user.id)
+        db.add(record)
+    record.id_type = data.id_type
+    record.id_last4 = data.id_number[-4:]      # only the last 4 digits are kept
+    record.status = "pending_provider"
+    db.commit()
+    return {
+        "status": record.status,
+        "id_type": record.id_type,
+        "id_last4": record.id_last4,
+        "note": "Identity provider check not completed. Payouts stay blocked.",
+    }
+
+
+@app.get("/kyc/status")
+def kyc_status(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    record = db.scalar(select(KycRecord).where(KycRecord.user_id == user.id))
+    if not record:
+        return {"status": "unverified"}
+    return {"status": record.status, "id_type": record.id_type, "id_last4": record.id_last4}
+
+@app.post("/kyc/sandbox-approve")
+def kyc_sandbox_approve(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    if os.getenv("KYC_SANDBOX_MODE", "").lower() != "true":
+        raise HTTPException(status_code=404, detail="Not found")
+    record = db.scalar(select(KycRecord).where(KycRecord.user_id == user.id))
+    if not record:
+        raise HTTPException(status_code=422, detail="Submit KYC first")
+    record.status = "verified"
+    record.provider_ref = "sandbox-switch"
+    db.commit()
+    return {"status": record.status, "provider_ref": record.provider_ref}
